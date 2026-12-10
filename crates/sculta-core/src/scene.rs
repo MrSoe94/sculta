@@ -2,7 +2,10 @@
 //! automatic topological invariant checks, and a compact (~100-token) LLM observation channel.
 
 use crate::boolean::{boolean_op_certified, BoolOp, OverlapCheck};
-use crate::export_opts::{export_mesh_with_options, export_mesh_with_options_named, write_glb_bytes_opts_named, ExportSettings, GlbOptions};
+use crate::export_opts::{
+    export_mesh_with_options, export_mesh_with_options_named, write_glb_bytes_opts_named,
+    ExportSettings, GlbOptions,
+};
 use crate::features::{extract_features, MeshFeatures};
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::invariants::{DisplayVolume, MeshInvariants};
@@ -1186,12 +1189,20 @@ impl Scene {
     /// O(1) lookup of `(self_intersection_certified, manifold_certified)` when `arc` is the exact
     /// immutable `Arc<PolyMesh>` currently stored under `name`. Avoids re-hashing unchanged parts.
     #[doc(hidden)]
-    pub fn part_certificates_for_arc(&self, name: &str, arc: &Arc<PolyMesh>) -> Option<(bool, bool)> {
+    pub fn part_certificates_for_arc(
+        &self,
+        name: &str,
+        arc: &Arc<PolyMesh>,
+    ) -> Option<(bool, bool)> {
         let cp = self.parts.get(name)?;
         Arc::ptr_eq(&cp.mesh, arc).then_some(cp.certs)
     }
 
-    pub fn set_part(&mut self, name: impl Into<String>, mesh: PolyMesh) -> Result<MeshInvariants, SceneError> {
+    pub fn set_part(
+        &mut self,
+        name: impl Into<String>,
+        mesh: PolyMesh,
+    ) -> Result<MeshInvariants, SceneError> {
         self.set_part_certified(name, mesh, None)
     }
 
@@ -1945,7 +1956,7 @@ impl Scene {
                 all_manifold = false;
                 part_has_issue = true;
                 warnings.push(format!(
-                    "part '{name}' has overlapping/self-intersecting shells ({} components; use union=true)",
+                    "part '{name}' has overlapping/self-intersecting shells ({} components; union the shells or split into named parts)",
                     inv.components
                 ));
             }
@@ -2037,7 +2048,15 @@ impl Scene {
             ));
         }
 
-        let status = if all_manifold { "OK" } else { "ERR" };
+        // A non-manifold scene admitted under --no-strict is a warning, not an
+        // eval error (exit code stays 0); reserve ERR for strict scenes.
+        let status = if all_manifold {
+            "OK"
+        } else if self.strict_manifold {
+            "ERR"
+        } else {
+            "WARN"
+        };
         let inst_suffix = if self.instances.is_empty() {
             String::new()
         } else {
@@ -2308,11 +2327,14 @@ impl Scene {
                 });
             }
             match kind {
+                // Info, not Warn: overlapping parts is the documented
+                // seating/join technique for assemblies, so flagging
+                // every overlap as a warning drowns real findings.
                 ContactKind::Intersecting => findings.push(LintFinding {
-                    severity: LintSeverity::Warn,
+                    severity: LintSeverity::Info,
                     code: "PART_INTERSECTION".into(),
                     part: format!("{}<->{}", a.name, b.name),
-                    message: "parts volumetrically interpenetrate (add clearance or boolean-union)".into(),
+                    message: "parts volumetrically overlap (fine for seating/overlap-joins; add clearance or boolean-union if unintended)".into(),
                 }),
                 ContactKind::NearGap => findings.push(LintFinding {
                     severity: LintSeverity::Warn,
@@ -2387,7 +2409,7 @@ mod tests {
             "self-intersection must mark ok=false even when overlap is Unverified"
         );
         assert!(
-            obs.text.starts_with("ERR [1.00ms]"),
+            obs.text.starts_with("WARN [1.00ms]"),
             "obs.text={}",
             obs.text
         );
