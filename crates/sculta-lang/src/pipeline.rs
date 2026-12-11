@@ -569,6 +569,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "floor" | "ceil" | "round" => 1,
         "pow" | "rand" => 2,
         "clamp" => 3,
+        "len" | "sum" => 1,
         "bezier" => 2,
         "nurbs" | "bspline" => 3,
         "clearance" | "section" => 2,
@@ -741,6 +742,8 @@ const CALL_NAMES: &[&str] = &[
     "clamp",
     "pow",
     "rand",
+    "len",
+    "sum",
 ];
 
 const PIPE_OP_NAMES: &[&str] = &[
@@ -865,6 +868,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "clamp" => &["x", "lo", "hi"],
         "pow" => &["base", "exp"],
         "rand" => &["i", "seed"],
+        "len" | "sum" => &["xs", "list"],
         "bezier" => &["points", "pts", "segs", "segments"],
         "nurbs" | "bspline" => &[
             "points", "pts", "degree", "deg", "segs", "segments", "weights",
@@ -1884,6 +1888,12 @@ impl<'a> Parser<'a> {
                             names.kw.insert(k.clone(), id.clone());
                         }
                     }
+                    if kw_args.contains_key(&k) {
+                        return Err(format!(
+                            "line {}: duplicate keyword argument '{k}'",
+                            self.toks[arg_start].1
+                        ));
+                    }
                     kw_args.insert(k, v);
                 } else {
                     let arg_start = self.pos;
@@ -2070,6 +2080,28 @@ impl<'a> Parser<'a> {
                 let i = rand_arg(get_num(0, "i", None)?, "i", &ctx)?;
                 let seed = rand_arg(get_num(1, "seed", Some(0.0))?, "seed", &ctx)?;
                 return Ok(Val::Num(seeded_rand(i, seed)));
+            }
+            "len" | "sum" => {
+                let v = kw
+                    .get("xs")
+                    .or_else(|| kw.get("list"))
+                    .or_else(|| pos.first())
+                    .ok_or_else(|| format!("{ctx}: missing argument 'xs' (pos 0)"))?;
+                let items = match v {
+                    Val::List(items) => items,
+                    Val::Str(s) if name == "len" => {
+                        return Ok(Val::Num(s.chars().count() as f64));
+                    }
+                    _ => return Err(format!("{ctx}: {name}() expects a list")),
+                };
+                if name == "len" {
+                    return Ok(Val::Num(items.len() as f64));
+                }
+                let mut total = 0.0;
+                for item in items {
+                    total += item.as_num(&ctx)?;
+                }
+                return Ok(Val::Num(check_finite(total, "sum")?));
             }
             "bezier" => {
                 let ctrl = kw
@@ -2538,7 +2570,7 @@ impl<'a> Parser<'a> {
                     || sz <= 1e-9
                 {
                     return Err(format!(
-                        "{ctx}: box requires positive dimensions (sx={sx}, sy={sy}, sz={sz})"
+                        "{ctx}: box requires dimensions > 1e-9 (sx={sx}, sy={sy}, sz={sz})"
                     ));
                 }
                 sculta_core::primitives::make_box(sx, sy, sz, op_id)
