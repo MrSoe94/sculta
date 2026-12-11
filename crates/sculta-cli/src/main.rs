@@ -58,7 +58,7 @@ fn print_help() {
                                  and ortho_height or fov_y_degrees)\n\
            --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
            --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
-           --strict/--no-strict  Enforce watertight manifold geometry (default: --strict)\n\
+           --strict/--no-strict  Enforce watertight manifold geometry and reject perturbed Boolean results (default: --strict)\n\
            --critique            Run deterministic craftsmanship lint & assembly contact checks\n\
            --contact-tolerance L Absolute NEAR_GAP window in model units (default: 5e-4 * scene diagonal)\n\
            --report-disjoint     Also list DISJOINT pairs in the contact graph\n\
@@ -595,12 +595,15 @@ fn main() {
             if is_lint_cmd {
                 let rep = lint_report.expect("is_lint_cmd forces critique = true");
                 if as_json {
-                    write_stdout_line(
-                        &serde_json::to_string(&rep)
-                            .expect("LintReport serialization is infallible"),
-                    );
+                    let mut value = serde_json::to_value(&rep).expect("LintReport serialization is infallible");
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("warnings".into(), serde_json::json!(obs.warnings));
+                        obj.insert("boolean_approximate".into(), serde_json::json!(obs.boolean_approximate));
+                    }
+                    write_stdout_line(&value.to_string());
                 } else {
                     write_stdout_line(&rep.full_text());
+                    for warning in &obs.warnings { eprintln!("WARN: {warning}"); }
                 }
             } else if as_json {
                 if let Some(rep) = lint_report {

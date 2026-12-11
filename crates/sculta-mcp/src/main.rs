@@ -836,6 +836,20 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_490_mcp_policy_and_session_history() {
+        let code = "p=box(2,2,2)|add(box(1,1,1),at=(1.5,1.5,1.5))";
+        let mut scene = Scene::new();
+        let strict = handle_tool_call(&mut scene,"eval",&json!({"code":code,"strict":true}));
+        assert!(strict.is_error && strict.text.contains("SCULTA_BOOLEAN_APPROXIMATE"), "{}",strict.text);
+        assert!(scene.part_names().is_empty());
+        let permissive = handle_tool_call(&mut scene,"eval",&json!({"code":code,"strict":false}));
+        assert!(!permissive.is_error && permissive.text.contains("SCULTA_BOOLEAN_APPROXIMATE"),"{}",permissive.text);
+        let next = handle_tool_call(&mut scene,"eval",&json!({"code":"q=box(1,1,1)","strict":true}));
+        assert!(next.is_error && next.text.contains("SCULTA_BOOLEAN_APPROXIMATE"));
+    }
+
     use std::io::{BufReader, Cursor};
 
     #[test]

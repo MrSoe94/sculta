@@ -286,6 +286,7 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
     if format == "json" {
         let mut resp = HttpResponse::json(200, "OK", json!({
             "ok": obs.ok,
+            "boolean_approximate": obs.boolean_approximate,
             "elapsed_ms": (ms * 100.0).round() / 100.0,
             "text": obs.text,
             "parts": obs.parts,
@@ -296,6 +297,9 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
         return resp;
     }
 
+    if obs.boolean_approximate {
+        return HttpResponse::json(422, "Unprocessable Entity", json!({ "ok": false, "error": "SCULTA_BOOLEAN_APPROXIMATE: binary response cannot disclose approximation; request format=json", "warnings": obs.warnings }));
+    }
     let mesh = match scene.merged_mesh(part) {
         Ok(m) => m,
         Err(e) => return HttpResponse::json(422, "Unprocessable Entity", json!({ "ok": false, "error": e.to_string() })),
@@ -688,6 +692,20 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_490_http_policy_and_binary_boundary() {
+        let code = "p=box(2,2,2)|add(box(1,1,1),at=(1.5,1.5,1.5))";
+        for (strict, format, expected) in [(true,"json",422), (false,"json",200), (false,"stl",422)] {
+            let request = json!({"code":code,"strict":strict,"format":format});
+            let response = handle_eval(request.to_string().as_bytes());
+            assert_eq!(response.status,expected);
+            let payload: Value = serde_json::from_slice(&response.body).expect("JSON");
+            assert!(payload.to_string().contains("SCULTA_BOOLEAN_APPROXIMATE"));
+            if expected == 200 { assert_eq!(payload["boolean_approximate"],json!(true)); }
+        }
+    }
+
     use std::io::Cursor;
 
     #[test]

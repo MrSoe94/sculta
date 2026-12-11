@@ -1,7 +1,7 @@
 //! Transactional multi-part modeling scene with O(1) copy-on-write snapshots,
 //! automatic topological invariant checks, and a compact (~100-token) LLM observation channel.
 
-use crate::boolean::{boolean_op_certified, BoolOp, OverlapCheck};
+use crate::boolean::{boolean_op_certified, tool_nudge_warning, with_tool_nudge_report, BoolOp, OverlapCheck, ToolNudge, BOOLEAN_APPROXIMATE_CODE};
 use crate::export_opts::{export_mesh_with_options, export_mesh_with_options_named, write_glb_bytes_opts_named, ExportSettings, GlbOptions};
 use crate::features::{extract_features, MeshFeatures};
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
@@ -152,12 +152,17 @@ struct SceneHistory {
 pub struct SceneTransaction {
     pre_snapshot: SceneSnapshot,
     pre_revision: u64,
+    pre_boolean_approximate: bool,
+    pre_warnings: Vec<String>,
+    pre_notes: Vec<String>,
     history: Box<SceneHistory>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Observation {
     pub ok: bool,
+    /// True if this session has accepted a known perturbed Boolean. False is not an exactness proof.
+    pub boolean_approximate: bool,
     pub elapsed_ms: f64,
     pub parts: BTreeMap<String, MeshInvariants>,
     pub diff: String,
@@ -183,6 +188,8 @@ pub struct Scene {
     /// glTF export defaults (pivot, auto-smooth), set by `pivot(...)` / `smooth(...)` statements or CLI flags.
     pub export_settings: ExportSettings,
     pub strict_manifold: bool,
+    // Conservative session provenance: undo/checkpoint cannot clear accepted perturbations.
+    boolean_approximate: bool,
     pub allow_fs_import: bool,
     pub fs_import_root: Option<std::path::PathBuf>,
     /// Additional allowed root directories for filesystem imports (e.g. repeatable MCP `--root`).
@@ -211,6 +218,12 @@ fn observed_volume_delta(previous: f64, current: f64) -> f64 {
     }
 }
 
+
+struct NudgeReport {
+    warning: Option<String>,
+    note: Option<String>,
+}
+
 impl Scene {
     pub fn new() -> Self {
         Self {
@@ -228,6 +241,7 @@ impl Scene {
             unit: Unit::default(),
             export_settings: ExportSettings::default(),
             strict_manifold: false,
+            boolean_approximate: false,
             allow_fs_import: true,
             fs_import_root: None,
             fs_import_roots: None,
@@ -466,6 +480,59 @@ impl Scene {
         std::mem::take(&mut self.eval_warnings)
     }
 
+    /// Strict means no newly perturbed result, and no prior accepted perturbation in this session.
+    /// The history flag is deliberately conservative: restart from trusted inputs to clear it.
+    pub fn require_unperturbed_session(&self) -> Result<(), SceneError> {
+        if self.strict_manifold && self.boolean_approximate {
+            return Err(SceneError::InvariantViolation { part: "scene".into(), reason: format!("{BOOLEAN_APPROXIMATE_CODE}: this session previously accepted a perturbed Boolean; start a new scene from trusted inputs") });
+        }
+        Ok(())
+    }
+
+    /// Splits the events of one operation into an approximation warning (perturbed geometry was
+    /// returned: taints the session and is rejected under strict) and a note (a nudged sliver was
+    /// suppressed and the result is empty: reported only; strict mode's own empty-result check
+    /// still applies).
+    fn checked_nudge_warning(&self, context: &str, events: &[ToolNudge]) -> Result<NudgeReport, SceneError> {
+        self.require_unperturbed_session()?;
+        let perturbed = events.iter().any(|e| e.kind.perturbs_result());
+        let warning = if perturbed { tool_nudge_warning(events).map(|m| format!("{context}: {m}")) } else { None };
+        let suppressed = events.len();
+        let note = (!perturbed && suppressed > 0).then(|| format!(
+            "{context}: Boolean result is empty: a perturbed retry left only a sliver no thicker than the nudge, which was discarded (thin-result suppressions={suppressed})"
+        ));
+        if self.strict_manifold {
+            if let Some(reason) = warning { return Err(SceneError::InvariantViolation { part: context.into(), reason }); }
+            return Ok(NudgeReport { warning: None, note: None });
+        }
+        Ok(NudgeReport { warning, note })
+    }
+
+    fn publish_nudge_warning(&mut self, report: NudgeReport) {
+        if let Some(warning) = report.warning {
+            self.boolean_approximate = true;
+            self.push_warning(warning);
+        }
+        if let Some(note) = report.note {
+            self.push_warning(note);
+        }
+    }
+
+    /// Language transaction boundary: the caller must roll back on error.
+    #[doc(hidden)]
+    pub fn accept_boolean_nudges(&mut self, context: &str, events: &[ToolNudge]) -> Result<(), SceneError> {
+        let report = self.checked_nudge_warning(context, events)?;
+        self.publish_nudge_warning(report);
+        Ok(())
+    }
+
+    fn set_reported_part(&mut self, target: &str, mesh: PolyMesh, certs: Option<(bool, bool)>, events: &[ToolNudge]) -> Result<MeshInvariants, SceneError> {
+        let report = self.checked_nudge_warning(target, events)?;
+        let inv = self.set_part_certified(target, mesh, certs)?;
+        self.publish_nudge_warning(report);
+        Ok(inv)
+    }
+
     pub fn clearance(
         &self,
         a: &str,
@@ -593,6 +660,7 @@ impl Scene {
     /// Export `mesh` (typically from [`Scene::merged_mesh`]) to in-memory bytes by extension,
     /// using this scene's model unit.
     pub fn export_mesh_bytes(&self, mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> {
+        self.require_unperturbed_session().map_err(|e| e.to_string())?;
         crate::export_opts::export_mesh_bytes_opts(mesh, ext, &self.glb_options(true))
     }
 
@@ -605,6 +673,7 @@ impl Scene {
         yup: bool,
     ) -> serde_json::Value {
         let mut sculta_meta = serde_json::json!({
+            "boolean_approximate": self.boolean_approximate,
             "watertight": inv.watertight,
             "non_manifold_edges": inv.non_manifold_edges,
             "components": inv.components,
@@ -632,6 +701,7 @@ impl Scene {
     /// Export the selected or last modified part as GLB, preserving its name.
     /// A scene with only instances is exported as a merged mesh.
     pub fn export_part_glb_bytes(&self, part: Option<&str>) -> Result<Vec<u8>, SceneError> {
+        self.require_unperturbed_session()?;
         if let Some(name) = part.or_else(|| self.last_part_name()) {
             let mesh = self.get_part(name)?;
             return write_glb_bytes_opts_named(mesh, &self.glb_options(true), name)
@@ -658,6 +728,7 @@ impl Scene {
         &self,
         opts: GlbSceneOptions,
     ) -> Result<Vec<u8>, SceneError> {
+        self.require_unperturbed_session()?;
         // Each part is written relative to its pivot (its own, else the scene default) and its node
         // is moved there, so world placement is unchanged. Instances keep their prototype's origin.
         let prepared: Vec<(Arc<PolyMesh>, crate::math::Vec3)> = self
@@ -762,6 +833,7 @@ impl Scene {
         out.assets = self.assets.clone();
         out.query_notes = self.query_notes.clone();
         out.eval_warnings = self.eval_warnings.clone();
+        out.boolean_approximate = self.boolean_approximate;
         out.unit = self.unit;
 
         for node in self.placed_nodes() {
@@ -806,6 +878,7 @@ impl Scene {
     /// Export ALL named scene parts and lightweight instances to in-memory bytes by extension
     /// (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`, `png`, `svg`).
     pub fn export_scene_bytes(&self, ext: &str) -> Result<Vec<u8>, SceneError> {
+        self.require_unperturbed_session()?;
         match ext.trim_start_matches('.').to_lowercase().as_str() {
             "glb" => self.export_scene_glb_bytes(true),
             "obj" => {
@@ -852,6 +925,7 @@ impl Scene {
     /// (`.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.stp`, `.png`, `.svg`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn export_scene_path(&self, path: &Path) -> Result<usize, SceneError> {
+        self.require_unperturbed_session()?;
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -960,6 +1034,9 @@ impl Scene {
         SceneTransaction {
             pre_snapshot: self.capture_snapshot(),
             pre_revision: self.revision,
+            pre_boolean_approximate: self.boolean_approximate,
+            pre_warnings: self.eval_warnings.clone(),
+            pre_notes: self.query_notes.clone(),
             history: self.history.clone(),
         }
     }
@@ -985,8 +1062,9 @@ impl Scene {
         self.restore_snapshot(tx.pre_snapshot);
         self.revision = tx.pre_revision;
         self.history = tx.history;
-        self.query_notes.clear();
-        self.eval_warnings.clear();
+        self.boolean_approximate = tx.pre_boolean_approximate;
+        self.query_notes = tx.pre_notes;
+        self.eval_warnings = tx.pre_warnings;
     }
 
     pub fn push_undo(&mut self) {
@@ -1204,6 +1282,7 @@ impl Scene {
         mut mesh: PolyMesh,
         known_certs: Option<(bool, bool)>,
     ) -> Result<MeshInvariants, SceneError> {
+        self.require_unperturbed_session()?;
         let name = name.into();
         if self.max_faces_per_part > 0 && mesh.faces.len() > self.max_faces_per_part {
             return Err(SceneError::OpFailed(format!(
@@ -1665,9 +1744,9 @@ impl Scene {
         let a_certs = self.part_certificates_for_arc(target, &a);
         let b = Arc::clone(self.get_part(other)?);
         let op = self.next_op();
-        let (res, certs) = boolean_op_certified(&a, a_certs, &b, op_kind, Some(other), op)
+        let ((res, certs), events) = with_tool_nudge_report(|| boolean_op_certified(&a, a_certs, &b, op_kind, Some(other), op))
             .map_err(SceneError::OpFailed)?;
-        let inv = self.set_part_certified(target, res, Some(certs))?;
+        let inv = self.set_reported_part(target, res, Some(certs), &events)?;
         if !keep_other && target != other {
             self.parts.remove(other);
         }
@@ -1683,8 +1762,8 @@ impl Scene {
     ) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
-        let res = ops::extrude_faces(&m, sel, dist, dir, op).map_err(SceneError::OpFailed)?;
-        self.set_part(target, res)
+        let (res, events) = with_tool_nudge_report(|| ops::extrude_faces(&m, sel, dist, dir, op)).map_err(SceneError::OpFailed)?;
+        self.set_reported_part(target, res, None, &events)
     }
 
     pub fn inset(
@@ -1709,12 +1788,11 @@ impl Scene {
     ) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
-        let (res, warn) = ops::bevel_edges_with_warning(&m, sel, width, segments, op)
+        let ((res, warn), events) = with_tool_nudge_report(|| ops::bevel_edges_with_warning(&m, sel, width, segments, op))
             .map_err(SceneError::OpFailed)?;
-        if let Some(msg) = warn {
-            self.push_warning(msg);
-        }
-        self.set_part(target, res)
+        let inv = self.set_reported_part(target, res, None, &events)?;
+        if let Some(msg) = warn { self.push_warning(msg); }
+        Ok(inv)
     }
 
     pub fn subsurf(&mut self, target: &str, levels: usize) -> Result<MeshInvariants, SceneError> {
@@ -1737,8 +1815,8 @@ impl Scene {
     ) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
-        let res = ops::shell_solid(&m, thickness, open_top, op).map_err(SceneError::OpFailed)?;
-        self.set_part(target, res)
+        let (res, events) = with_tool_nudge_report(|| ops::shell_solid(&m, thickness, open_top, op)).map_err(SceneError::OpFailed)?;
+        self.set_reported_part(target, res, None, &events)
     }
 
     pub fn transform(
@@ -1804,8 +1882,8 @@ impl Scene {
     ) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
-        let res = ops::mirror_mesh(&m, axis, union_with_orig, op).map_err(SceneError::OpFailed)?;
-        self.set_part(target, res)
+        let (res, events) = with_tool_nudge_report(|| ops::mirror_mesh(&m, axis, union_with_orig, op)).map_err(SceneError::OpFailed)?;
+        self.set_reported_part(target, res, None, &events)
     }
 
     pub fn array_linear(
@@ -1817,10 +1895,10 @@ impl Scene {
     ) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
-        let res =
-            ops::array_linear_bounded(&m, count, step, union_all, self.max_faces_per_part, op)
+        let (res, events) = with_tool_nudge_report(||
+            ops::array_linear_bounded(&m, count, step, union_all, self.max_faces_per_part, op))
                 .map_err(SceneError::OpFailed)?;
-        self.set_part(target, res)
+        self.set_reported_part(target, res, None, &events)
     }
 
     pub fn array_radial(
@@ -1831,7 +1909,7 @@ impl Scene {
     ) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
-        let res = ops::array_radial_ex_bounded(
+        let (res, events) = with_tool_nudge_report(|| ops::array_radial_ex_bounded(
             &m,
             count,
             0.0,
@@ -1839,13 +1917,14 @@ impl Scene {
             union_all,
             self.max_faces_per_part,
             op,
-        )
+        ))
         .map_err(SceneError::OpFailed)?;
-        self.set_part(target, res)
+        self.set_reported_part(target, res, None, &events)
     }
 
     /// Combine ALL named scene parts into a single `PolyMesh`, preserving every part's materials and colors.
     pub fn merged_scene_mesh(&self) -> Result<PolyMesh, SceneError> {
+        self.require_unperturbed_session()?;
         if self.parts.is_empty() && self.instances.is_empty() {
             return Err(SceneError::EmptyScene);
         }
@@ -1870,6 +1949,7 @@ impl Scene {
 
     /// Return the requested part, or the last modified part (avoiding exporting leaked temp operands).
     pub fn merged_mesh(&self, part_opt: Option<&str>) -> Result<PolyMesh, SceneError> {
+        self.require_unperturbed_session()?;
         if let Some(p) = part_opt {
             return Ok((**self.get_part(p)?).clone());
         }
@@ -1884,6 +1964,7 @@ impl Scene {
         path: &Path,
         part_opt: Option<&str>,
     ) -> Result<MeshInvariants, SceneError> {
+        self.require_unperturbed_session()?;
         if let Some(p) = part_opt.or_else(|| self.last_part_name()) {
             let entry = self
                 .parts
@@ -1907,6 +1988,9 @@ impl Scene {
     ) -> Observation {
         let mut invs = BTreeMap::new();
         let mut warnings = self.eval_warnings.clone();
+        if self.boolean_approximate && !warnings.iter().any(|w| w.contains(BOOLEAN_APPROXIMATE_CODE)) {
+            warnings.push(format!("{BOOLEAN_APPROXIMATE_CODE}: session previously accepted perturbed Boolean geometry; provenance is conservative, not per-part"));
+        }
         let mut lines = vec![String::new()];
 
         let mut all_manifold = true;
@@ -2108,6 +2192,7 @@ impl Scene {
 
         Observation {
             ok: all_manifold,
+            boolean_approximate: self.boolean_approximate,
             elapsed_ms,
             parts: invs,
             diff,
@@ -2138,6 +2223,9 @@ impl Scene {
         use crate::spatial::{classify_contact, ContactKind, PartContact};
 
         let mut findings: Vec<LintFinding> = Vec::new();
+        if self.boolean_approximate {
+            findings.push(LintFinding { severity: LintSeverity::Warn, code: BOOLEAN_APPROXIMATE_CODE.into(), part: "scene".into(), message: "session has accepted perturbed Boolean geometry; output error is not bounded by tool displacement".into() });
+        }
         let active_parts: Vec<(&String, &Arc<CachedPart>)> = self
             .parts
             .iter()
