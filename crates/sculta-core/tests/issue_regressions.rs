@@ -1007,6 +1007,22 @@ fn issue_281_gear_shell_top_tear() {
             assert!(inv.volume > 0.0);
         }
     }
+
+
+#[test]
+fn issue_186_section_loop_count_does_not_depend_on_model_scale() {
+    use sculta_core::primitives::make_cylinder;
+    use sculta_core::spatial::section_z;
+    for (r, h) in [(0.001, 0.02), (1.0, 20.0), (1000.0, 20.0)] {
+        let c = make_cylinder(r, h, 64, 1);
+        assert_eq!(section_z(&c, 0.0).loops, 1, "cylinder r={r}");
+    }
+    // A pipe has two loops at any scale.
+    for s in [0.001, 1.0, 1000.0] {
+        let p = sculta_core::primitives::make_pipe(2.0 * s, s, 20.0 * s, 64, 1).unwrap();
+        assert_eq!(section_z(&p, 0.0).loops, 2, "pipe scale={s}");
+    }
+}
 }
 
 #[test]
